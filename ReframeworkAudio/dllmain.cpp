@@ -2,30 +2,38 @@
 #include <mutex>
 #include <map>
 #include <string>
+#include <cstring>
 
 #include "reframework/API.h"
 
-#define SDL_MAIN_HANDLED
-#include "SDL2/SDL.h"
-#include "SDL2/SDL_mixer.h"
+// SoLoud audio engine (miniaudio backend)
+#include "soloud.h"
+#include "soloud_wav.h"
 
 #include <sol/sol.hpp>
 
-// REFramework API 接口函数指针
+// REFramework API function pointers
 static const REFrameworkPluginFunctions* g_functions = nullptr;
 
-// 音频数据结构体（使用 Mix_Music 以支持进度查询与跳转）
+// SoLoud engine singleton (shared by all voices)
+static SoLoud::Soloud g_soloud;
+
+// Per-audio data: one Wav source + default params
 typedef struct AudioData {
-    Mix_Music* music;   // 音频数据指针（流式解码，支持 MP3/OGG/WAV）
-    int volume;         // 音量（0-128）
+    SoLoud::Wav* wav;      // decoded PCM data (fully loaded into memory)
+    int volume;            // default volume (0-128)
+    double speed;          // default playback rate (1.0 = normal)
+    SoLoud::handle handle; // voice handle for current playback (0 = not playing)
 } AudioData;
 
-// 音频列表、互斥锁与当前播放项
+// Audio registry + mutex
 static std::mutex g_audioMutex;
 static std::map<std::string, AudioData> g_audioList;
-static std::string g_currentName;   // 当前正在播放的音频名（Mix_Music 同时只能播一个）
+// Name of the currently playing "main" audio. playAudio() keeps only one
+// main audio at a time; playAudioConcurrent() does not touch this.
+static std::string g_mainName;
 
-// 日志输出函数
+// Log helpers
 static void logInfo(const std::string& msg) {
     if (g_functions && g_functions->log_info) {
         g_functions->log_info("[ReframeworkAudio] %s", msg.c_str());
@@ -38,151 +46,242 @@ static void logError(const std::string& msg) {
     }
 }
 
-// 加载音频（支持 WAV/OGG/MP3 等 SDL_mixer 已初始化的格式）
+// Map 0-128 volume to SoLoud 0-1.0
+static float volumeToSoLoud(int v) {
+    if (v < 0) v = 0;
+    if (v > 128) v = 128;
+    return (float)v / 128.0f;
+}
+
+// Check if a handle is still a valid voice
+static bool handleValid(SoLoud::handle h) {
+    return h != 0 && g_soloud.isValidVoiceHandle(h);
+}
+
+// Load audio (WAV/OGG/MP3 handled by SoLoud built-in decoders)
 static bool loadAudio(std::string name, std::string path) {
     std::lock_guard<std::mutex> lock(g_audioMutex);
     if (g_audioList.count(name) > 0) {
-        logError("音频 " + name + " 已存在，无法加载");
+        logError("Audio " + name + " already exists");
         return true;
     }
-    AudioData audio;
-    audio.music = Mix_LoadMUS(path.c_str());
-    if (audio.music == NULL) {
-        logError("无法加载音频文件 " + path + "，错误信息：" + std::string(Mix_GetError()));
+    SoLoud::Wav* wav = new SoLoud::Wav();
+    SoLoud::result res = wav->load(path.c_str());
+    if (res != 0) {
+        logError("Failed to load " + path + " (soloud result=" + std::to_string(res) + ")");
+        delete wav;
         return false;
     }
+    AudioData audio;
+    audio.wav = wav;
     audio.volume = 128;
+    audio.speed = 1.0;
+    audio.handle = 0;
     g_audioList[name] = audio;
     return true;
 }
 
-// 播放音频
+// Play audio as the "main" audio. Only one main audio plays at a time;
+// every call immediately stops whatever main audio was playing before
+// (even if it is the same name, i.e. re-playing restarts from the beginning).
+// Non-looping. This restores the original single-channel (Mix_Music) semantics.
 static bool playAudio(std::string name) {
     std::lock_guard<std::mutex> lock(g_audioMutex);
     if (g_audioList.count(name) == 0) {
-        logError("音频 " + name + " 不存在，无法播放");
+        logError("Audio " + name + " does not exist");
+        return false;
+    }
+    // Stop the previous main audio unconditionally, so the new play always
+    // interrupts the old one (including re-playing the same name from 0).
+    if (!g_mainName.empty()) {
+        auto it = g_audioList.find(g_mainName);
+        if (it != g_audioList.end() && handleValid(it->second.handle)) {
+            g_soloud.stop(it->second.handle);
+        }
+        g_mainName.clear();
+    }
+    AudioData* audio = &g_audioList[name];
+    // play(audioSource, volume, pan, paused)
+    SoLoud::handle h = g_soloud.play(*audio->wav, volumeToSoLoud(audio->volume), 0.0f, false);
+    if (h == 0) {
+        logError("Failed to play " + name);
+        return false;
+    }
+    g_soloud.setRelativePlaySpeed(h, (float)audio->speed);
+    audio->handle = h;
+    g_mainName = name;
+    return true;
+}
+
+// Play audio concurrently. Unlike playAudio(), this does NOT stop any other
+// playing audio; every call launches a new independent voice. Use for SFX
+// or overlapping sounds. This audio's own handle is overwritten each call,
+// so pause/seek/volume-by-name only affects the latest concurrent voice.
+static bool playAudioConcurrent(std::string name) {
+    std::lock_guard<std::mutex> lock(g_audioMutex);
+    if (g_audioList.count(name) == 0) {
+        logError("Audio " + name + " does not exist");
         return false;
     }
     AudioData* audio = &g_audioList[name];
-    if (Mix_PlayMusic(audio->music, 0) == -1) {
-        logError("无法播放音频 " + name + "，错误信息：" + std::string(Mix_GetError()));
+    SoLoud::handle h = g_soloud.play(*audio->wav, volumeToSoLoud(audio->volume), 0.0f, false);
+    if (h == 0) {
+        logError("Failed to play " + name);
         return false;
     }
-    Mix_VolumeMusic(audio->volume);
-    g_currentName = name;
+    g_soloud.setRelativePlaySpeed(h, (float)audio->speed);
+    audio->handle = h;
     return true;
 }
 
-// 暂停播放
+// Pause (only pauses the current voice of this audio)
 static bool pauseAudio(std::string name) {
     std::lock_guard<std::mutex> lock(g_audioMutex);
     if (g_audioList.count(name) == 0) {
-        logError("音频 " + name + " 不存在，无法暂停");
+        logError("Audio " + name + " does not exist");
         return false;
     }
-    if (g_currentName != name) {
-        logError("音频 " + name + " 当前未在播放，无法暂停");
+    AudioData* audio = &g_audioList[name];
+    if (!handleValid(audio->handle)) {
+        logError("Audio " + name + " is not playing");
         return false;
     }
-    Mix_PauseMusic();
+    g_soloud.setPause(audio->handle, true);
     return true;
 }
 
-// 恢复音频播放
+// Resume
 static bool resumeAudio(std::string name) {
     std::lock_guard<std::mutex> lock(g_audioMutex);
     if (g_audioList.count(name) == 0) {
-        logError("音频 " + name + " 不存在，无法恢复");
+        logError("Audio " + name + " does not exist");
         return false;
     }
-    if (g_currentName != name) {
-        logError("音频 " + name + " 当前未在播放，无法恢复");
+    AudioData* audio = &g_audioList[name];
+    if (!handleValid(audio->handle)) {
+        logError("Audio " + name + " is not playing");
         return false;
     }
-    Mix_ResumeMusic();
+    g_soloud.setPause(audio->handle, false);
     return true;
 }
 
-// 控制播放进度（position 单位：秒）
+// Seek (position in seconds)
 static bool seekAudio(std::string name, double position) {
     std::lock_guard<std::mutex> lock(g_audioMutex);
     if (g_audioList.count(name) == 0) {
-        logError("音频 " + name + " 不存在，无法控制进度");
-        return false;
-    }
-    if (g_currentName != name) {
-        logError("音频 " + name + " 当前未在播放，无法控制进度");
+        logError("Audio " + name + " does not exist");
         return false;
     }
     if (position < 0) {
-        logError("位置不合法，无法控制进度");
+        logError("Invalid seek position");
         return false;
     }
-    Mix_SetMusicPosition(position);
+    AudioData* audio = &g_audioList[name];
+    if (!handleValid(audio->handle)) {
+        logError("Audio " + name + " is not playing");
+        return false;
+    }
+    g_soloud.seek(audio->handle, (float)position);
     return true;
 }
 
-// 控制播放音量（0-128）
+// Volume (0-128)
 static bool setVolume(std::string name, int volume) {
     std::lock_guard<std::mutex> lock(g_audioMutex);
     if (g_audioList.count(name) == 0) {
-        logError("音频 " + name + " 不存在，无法控制音量");
+        logError("Audio " + name + " does not exist");
         return false;
     }
     if (volume < 0 || volume > 128) {
-        logError("音量不合法，无法控制音量");
+        logError("Volume out of range (0-128)");
         return false;
     }
     AudioData* audio = &g_audioList[name];
     audio->volume = volume;
-    if (g_currentName == name) {
-        Mix_VolumeMusic(volume);
+    // Apply immediately if this audio is currently playing
+    if (handleValid(audio->handle)) {
+        g_soloud.setVolume(audio->handle, volumeToSoLoud(volume));
     }
     return true;
 }
 
-// 获取当前播放进度（返回秒数）
+// Set playback speed (rate: 1.0=normal, >1 faster, <1 slower)
+static bool setAudioSpeed(std::string name, double rate) {
+    std::lock_guard<std::mutex> lock(g_audioMutex);
+    if (g_audioList.count(name) == 0) {
+        logError("Audio " + name + " does not exist");
+        return false;
+    }
+    if (rate <= 0.0) {
+        logError("Speed must be > 0");
+        return false;
+    }
+    AudioData* audio = &g_audioList[name];
+    audio->speed = rate;
+    // Apply immediately if this audio is currently playing
+    if (handleValid(audio->handle)) {
+        g_soloud.setRelativePlaySpeed(audio->handle, (float)rate);
+    }
+    return true;
+}
+
+// Get playback speed
+static double getAudioSpeed(std::string name) {
+    std::lock_guard<std::mutex> lock(g_audioMutex);
+    if (g_audioList.count(name) == 0) {
+        return -1.0;
+    }
+    return g_audioList[name].speed;
+}
+
+// Get current position (seconds)
 static double getCurrentPosition(std::string name) {
     std::lock_guard<std::mutex> lock(g_audioMutex);
     if (g_audioList.count(name) == 0) {
-        logError("音频 " + name + " 不存在，无法获取进度");
         return -1.0;
     }
-    if (g_currentName != name) {
+    AudioData* audio = &g_audioList[name];
+    if (!handleValid(audio->handle)) {
         return 0.0;
     }
-    return Mix_GetMusicPosition(g_audioList[name].music);
+    return (double)g_soloud.getStreamTime(audio->handle);
 }
 
-// 获取音频总时长（返回秒数）
+// Get total duration (seconds)
 static double getAudioSize(std::string name) {
     std::lock_guard<std::mutex> lock(g_audioMutex);
     if (g_audioList.count(name) == 0) {
-        logError("音频 " + name + " 不存在，无法获取音频大小");
         return -1.0;
     }
-    return Mix_MusicDuration(g_audioList[name].music);
+    return (double)g_audioList[name].wav->getLength();
 }
 
-// 释放音频资源
+// Release audio resource
 static void freeAudio(std::string name) {
     std::lock_guard<std::mutex> lock(g_audioMutex);
     if (g_audioList.count(name) == 0) {
         return;
     }
-    if (g_currentName == name) {
-        Mix_HaltMusic();
-        g_currentName.clear();
+    AudioData* audio = &g_audioList[name];
+    // Stop the voice if still playing
+    if (handleValid(audio->handle)) {
+        g_soloud.stop(audio->handle);
     }
-    Mix_FreeMusic(g_audioList[name].music);
+    // If this was the main audio, clear the main-name tracking
+    if (g_mainName == name) {
+        g_mainName.clear();
+    }
+    delete audio->wav;
     g_audioList.erase(name);
 }
 
-// Lua 状态创建回调 - 在此注册音频函数到 Lua 全局表
+// Lua state created callback - register audio functions into Lua globals
 static void onLuaStateCreated(lua_State* L) {
     sol::state_view lua(L);
     lua.set_function("loadAudio", loadAudio);
     lua.set_function("playAudio", playAudio);
+    lua.set_function("playAudioConcurrent", playAudioConcurrent);
     lua.set_function("pauseAudio", pauseAudio);
     lua.set_function("resumeAudio", resumeAudio);
     lua.set_function("seekAudio", seekAudio);
@@ -190,10 +289,12 @@ static void onLuaStateCreated(lua_State* L) {
     lua.set_function("getCurrentPosition", getCurrentPosition);
     lua.set_function("getAudioSize", getAudioSize);
     lua.set_function("deleteAudio", freeAudio);
-    logInfo("Lua 音频函数注册完成");
+    lua.set_function("setAudioSpeed", setAudioSpeed);
+    lua.set_function("getAudioSpeed", getAudioSpeed);
+    logInfo("Lua audio functions registered");
 }
 
-// REFramework 插件版本声明
+// REFramework plugin version declaration
 extern "C" __declspec(dllexport) void reframework_plugin_required_version(REFrameworkPluginVersion* version) {
     version->major = REFRAMEWORK_PLUGIN_VERSION_MAJOR;
     version->minor = REFRAMEWORK_PLUGIN_VERSION_MINOR;
@@ -201,37 +302,28 @@ extern "C" __declspec(dllexport) void reframework_plugin_required_version(REFram
     version->game_name = nullptr;
 }
 
-// REFramework 插件初始化
+// REFramework plugin initialize
 extern "C" __declspec(dllexport) bool reframework_plugin_initialize(const REFrameworkPluginInitializeParam* param) {
     g_functions = param->functions;
 
-    // 初始化 SDL 音频子系统
-    if (SDL_Init(SDL_INIT_AUDIO) < 0) {
-        logError(std::string("SDL 初始化失败：") + SDL_GetError());
+    // Initialize SoLoud engine (miniaudio backend, CLIP_ROUNDOFF)
+    SoLoud::result res = g_soloud.init(
+        SoLoud::Soloud::CLIP_ROUNDOFF,
+        SoLoud::Soloud::MINIAUDIO
+    );
+    if (res != SoLoud::SO_NO_ERROR) {
+        logError(std::string("SoLoud init failed (result=") + std::to_string(res) + ")");
         return false;
     }
+    // Use catmull-rom resampler for better pitch-shift quality (replaces old SDL_mixer linear interpolation)
+    g_soloud.setMainResampler(SoLoud::Soloud::RESAMPLER_CATMULLROM);
 
-    // 初始化 SDL_mixer
-    if (Mix_OpenAudio(22050, MIX_DEFAULT_FORMAT, 2, 4096) < 0) {
-        logError(std::string("SDL_mixer 初始化失败：") + Mix_GetError());
-        return false;
-    }
-    // 初始化 OGG 与 MP3 解码器（MP3 需 sdl2-mixer 启用 mpg123 特性）
-    int mixFlags = MIX_INIT_OGG | MIX_INIT_MP3;
-    int inited = Mix_Init(mixFlags);
-    if ((inited & MIX_INIT_OGG) == 0) {
-        logError(std::string("OGG 解码器初始化失败：") + Mix_GetError());
-    }
-    if ((inited & MIX_INIT_MP3) == 0) {
-        logError(std::string("MP3 解码器初始化失败（sdl2-mixer 需启用 mpg123 特性）：") + Mix_GetError());
-    }
-
-    // 注册 Lua 状态创建回调
     if (!g_functions->on_lua_state_created(onLuaStateCreated)) {
-        logError("注册 on_lua_state_created 回调失败");
+        logError("Failed to register on_lua_state_created");
+        g_soloud.deinit();
         return false;
     }
 
-    logInfo("ReframeworkAudio 插件初始化完成");
+    logInfo("ReframeworkAudio plugin initialized (SoLoud/miniaudio)");
     return true;
 }

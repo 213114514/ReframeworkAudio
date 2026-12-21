@@ -79,6 +79,18 @@ re.on_draw_ui(function()
         local r = setVolume(AUDIO_ID, 64)
         log.info('[testAudio] setVolume(64) -> ' .. tostring(r))
     end
+    if imgui.button('Speed 1.0x') then
+        local r = setAudioSpeed(AUDIO_ID, 1.0)
+        log.info('[testAudio] setAudioSpeed(1.0) -> ' .. tostring(r))
+    end
+    if imgui.button('Speed 1.5x') then
+        local r = setAudioSpeed(AUDIO_ID, 1.5)
+        log.info('[testAudio] setAudioSpeed(1.5) -> ' .. tostring(r))
+    end
+    if imgui.button('Speed 0.75x') then
+        local r = setAudioSpeed(AUDIO_ID, 0.75)
+        log.info('[testAudio] setAudioSpeed(0.75) -> ' .. tostring(r))
+    end
     if imgui.button('Delete (释放音频)') then
         local r = deleteAudio(AUDIO_ID)
         loadedPath = nil
@@ -88,4 +100,6 @@ re.on_draw_ui(function()
     -- 实时显示播放位置
     local pos = getCurrentPosition(AUDIO_ID)
     imgui.text('position: ' .. tostring(pos))
+    local spd = getAudioSpeed(AUDIO_ID)
+    imgui.text('speed: ' .. tostring(spd))
 end)

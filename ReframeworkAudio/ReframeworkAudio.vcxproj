@@ -47,7 +47,7 @@
       <FunctionLevelLinking>true</FunctionLevelLinking>
       <IntrinsicFunctions>true</IntrinsicFunctions>
       <SDLCheck>true</SDLCheck>
-      <PreprocessorDefinitions>_CRT_SECURE_NO_WARNINGS;NDEBUG;_WINDOWS;_USRDLL;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>_CRT_SECURE_NO_WARNINGS;NDEBUG;_WINDOWS;_USRDLL;WITH_MINIAUDIO;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <PrecompiledHeaderFile>
@@ -55,7 +55,7 @@
       <LanguageStandard>stdcpplatest</LanguageStandard>
       <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
       <AdditionalOptions>/d1trimfile:"$(SolutionDir)\" /source-charset:.936 /execution-charset:.936 %(AdditionalOptions)</AdditionalOptions>
-      <AdditionalIncludeDirectories>$(SolutionDir)lua-5.4.3\src;$(SolutionDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(SolutionDir)lua-5.4.3\src;$(SolutionDir);$(SolutionDir)soloud\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
     <Link>
       <SubSystem>Windows</SubSystem>
@@ -68,6 +68,15 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="dllmain.cpp" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- SoLoud 引擎源码（手动下载后解压至 soloud/ 目录，保留其原目录结构）
+         只编译 Windows + miniaudio 后端所需文件，排除其他平台后端与 tools -->
+    <ClCompile Include="..\soloud\src\core\*.cpp" />
+    <ClCompile Include="..\soloud\src\audiosource\wav\*.cpp" />
+    <ClCompile Include="..\soloud\src\filter\*.cpp" />
+    <ClCompile Include="..\soloud\src\backend\miniaudio\soloud_miniaudio.cpp" />
+    <ClCompile Include="..\soloud\src\audiosource\wav\stb_vorbis.c" />
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="..\lua-5.4.3\src\lapi.c" />
